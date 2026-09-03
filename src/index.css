@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+/* CryptoOpsec cyber theme: steel-blue darks + gold accent (matches dyor.cryptoopsec.com). */
+@theme {
+  --color-bg: #050f19;
+  --color-panel: #0e1f2f;
+  --color-panel2: #192e43;
+  --color-edge: #24384f;
+  --color-brand: #c9a31d;
+  --color-brand2: #e3bd44;
+  --color-muted: #7e96b8;
+  --color-ink: #e6eaf3;
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-orbitron: Orbitron, ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background: radial-gradient(1100px 550px at 75% -10%, #16314a 0%, transparent 60%), var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+@layer base {
+  h1,
+  h2 {
+    font-family: var(--font-orbitron);
+    letter-spacing: 0.01em;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-edge bg-panel p-5;
+  }
+  .pill {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium;
+  }
+  .btn {
+    @apply rounded-lg bg-brand px-4 py-2 text-sm font-semibold text-[#04101b] transition hover:bg-brand2 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-ghost {
+    @apply rounded-lg border border-edge bg-panel2 px-4 py-2 text-sm font-semibold text-ink transition hover:border-brand disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .input {
+    @apply w-full rounded-lg border border-edge bg-panel2 px-4 py-3 font-mono text-sm text-white placeholder-muted outline-none focus:border-brand;
+  }
+  .label {
+    @apply mb-1 block text-xs uppercase tracking-wide text-muted;
+  }
+  .mono {
+    @apply font-mono;
+  }
+}
