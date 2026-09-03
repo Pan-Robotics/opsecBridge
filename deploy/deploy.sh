@@ -38,7 +38,7 @@ log "build"
 npm run build
 log "rsync dist/ -> $HOST:$DEST"
 ssh "$HOST" "mkdir -p $DEST"
-rsync -az --delete dist/ "$HOST:$DEST/"
+rsync -az --delete --chown=root:root dist/ "$HOST:$DEST/"
 log "smoke"
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$URL" || echo 000)
 log "$URL -> HTTP $code"
