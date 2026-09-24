@@ -1,12 +1,19 @@
 import { describe, it, expect } from "vitest";
-import type { Address, Hash, Hex, TransactionReceipt } from "viem";
+import { getAddress, keccak256, pad, toHex, zeroAddress, type Address, type Hash, type Hex, type TransactionReceipt } from "viem";
 import {
   buildWithdrawTx,
   getStatus,
   mapStatus,
   prove,
+  sequenceOf,
   selectCandidateGames,
   estimateTimeToProve,
+  decodeSuperRoot,
+  superRootOutputRoot,
+  gameProxyAddress,
+  packGameMetadata,
+  listRecentGames,
+  findL2BlockAtTimestamp,
   computeOutputRoot,
   findProvableGame,
   classifyCheckRevert,
@@ -17,14 +24,20 @@ import {
   NotReadyError,
   WithdrawalStatusError,
   type GameInfo,
+  type L2Point,
   type WithdrawalStage,
   type L1StatusReader,
   type L2StatusReader,
 } from "../../src/lib/withdrawals.js";
-import { L2_STANDARD_BRIDGE, ARROW_L2, FINALIZED_WITHDRAWAL } from "../fixtures.js";
+import { L2_STANDARD_BRIDGE, ARROW_L2, FINALIZED_WITHDRAWAL, SUPER_GAME_20098 } from "../fixtures.js";
 
 const TO = "0x89e51fA8CA5D66cd220bAed62ED01e8951aa7c40" as const;
 const NOW = 1_800_000_000;
+const CHAIN10 = 10n;
+
+/** Synthetic L2 clock matching OP Mainnet: block 157338225 has timestamp 1790275227, 2s blocks. */
+const tsOf = (n: bigint) => 1_475_598_777n + 2n * n;
+const pt = (n: bigint): L2Point => ({ blockNumber: n, timestamp: tsOf(n) });
 
 describe("buildWithdrawTx", () => {
   it("targets the L2StandardBridge.withdrawTo with 200k min gas and empty data", () => {
@@ -83,10 +96,15 @@ describe("mapStatus", () => {
   });
 });
 
-// Synthetic games: one per hour, 1800 blocks apart, newest first. Plus one junk game claiming a timestamp-sized block.
+// ---------------------------------------------------------------------------
+// Synthetic games. Legacy: one per hour, 1800 blocks apart, newest first, plus a
+// junk game claiming a timestamp-sized block. Super: one per hour, sequence is
+// an L2 timestamp, extraData is the super-root preimage.
+// ---------------------------------------------------------------------------
 const HEAD = 156_427_350n;
+const HEAD_PT = pt(HEAD);
 const game = (index: number, l2BlockNumber: bigint, timestamp: number, rootClaim: Hex = `0x${index.toString(16).padStart(64, "0")}`): GameInfo => ({
-  index: BigInt(index), l2BlockNumber, timestamp: BigInt(timestamp), rootClaim,
+  index: BigInt(index), l2BlockNumber, timestamp: BigInt(timestamp), rootClaim, usesSuperRoots: false,
 });
 const GAMES: GameInfo[] = [
   game(19585, 156_425_914n, NOW - 600),
@@ -96,41 +114,108 @@ const GAMES: GameInfo[] = [
 ];
 const JUNK = game(19565, 1_788_379_214n, NOW - 80_000);
 
-describe("selectCandidateGames", () => {
-  it("drops games claiming blocks beyond the L2 head and games below the withdrawal block", () => {
+function superGame(index: number, l2Timestamp: bigint, createdAt: number, outputRoot: Hex, chainId = CHAIN10): GameInfo {
+  const extraData = `0x01${l2Timestamp.toString(16).padStart(16, "0")}${chainId.toString(16).padStart(64, "0")}${outputRoot.slice(2)}` as Hex;
+  return {
+    index: BigInt(index), l2BlockNumber: l2Timestamp, timestamp: BigInt(createdAt), rootClaim: keccak256(extraData),
+    extraData, metadata: `0x${"00".repeat(32)}`, usesSuperRoots: true,
+  };
+}
+/** Hourly super games ending 20 minutes before the head, newest first. Root claims are placeholders unless given. */
+const T0 = tsOf(HEAD) - 1200n;
+const SUPER: GameInfo[] = [
+  superGame(20100, T0, NOW - 600, `0x${"a1".repeat(32)}`),
+  superGame(20099, T0 - 3600n, NOW - 600 - 3612, `0x${"a2".repeat(32)}`),
+  superGame(20098, T0 - 7200n, NOW - 600 - 3612 - 3624, `0x${"a3".repeat(32)}`),
+  superGame(20097, T0 - 10800n, NOW - 600 - 3612 - 3624 - 3600, `0x${"a4".repeat(32)}`),
+];
+const SUPER_JUNK = superGame(20090, tsOf(HEAD) + 10_000n, NOW - 100, `0x${"ff".repeat(32)}`);
+
+describe("sequenceOf / selectCandidateGames", () => {
+  it("legacy games sequence by block number: drop games beyond the head and below the withdrawal", () => {
     const all = [...GAMES, JUNK];
-    expect(selectCandidateGames(all, 156_427_000n, HEAD)).toEqual([]);
-    expect(selectCandidateGames(all, 156_423_000n, HEAD).map((g) => g.index)).toEqual([19585n, 19584n]);
-    expect(selectCandidateGames(all, 156_423_987n, HEAD).map((g) => g.index)).toEqual([19585n, 19584n]);
+    expect(sequenceOf(GAMES[0]!, pt(5n))).toBe(5n);
+    expect(selectCandidateGames(all, pt(156_427_000n), HEAD_PT)).toEqual([]);
+    expect(selectCandidateGames(all, pt(156_423_000n), HEAD_PT).map((g) => g.index)).toEqual([19585n, 19584n]);
+    expect(selectCandidateGames(all, pt(156_423_987n), HEAD_PT).map((g) => g.index)).toEqual([19585n, 19584n]);
+  });
+  it("super games sequence by timestamp: drop games beyond the head time and before the withdrawal time", () => {
+    const all = [...SUPER, SUPER_JUNK];
+    expect(sequenceOf(SUPER[0]!, pt(5n))).toBe(tsOf(5n));
+    // a withdrawal 10 minutes before the head: no game reaches it
+    expect(selectCandidateGames(all, { blockNumber: HEAD - 300n, timestamp: tsOf(HEAD) - 600n }, HEAD_PT)).toEqual([]);
+    // a withdrawal two hours before T0 is covered by the two newest games plus 20098 exactly
+    const point = { blockNumber: 0n, timestamp: T0 - 7200n };
+    expect(selectCandidateGames(all, point, HEAD_PT).map((g) => g.index)).toEqual([20100n, 20099n, 20098n]);
+    expect(selectCandidateGames(all, point, HEAD_PT)).not.toContain(SUPER_JUNK);
   });
   it("orders newest first regardless of input order", () => {
-    expect(selectCandidateGames([...GAMES].reverse(), 0n, HEAD)[0]!.index).toBe(19585n);
+    expect(selectCandidateGames([...GAMES].reverse(), pt(0n), HEAD_PT)[0]!.index).toBe(19585n);
+    expect(selectCandidateGames([...SUPER].reverse(), { blockNumber: 0n, timestamp: 0n }, HEAD_PT)[0]!.index).toBe(20100n);
   });
 });
 
 describe("estimateTimeToProve", () => {
-  it("projects the next game from the median cadence, ignoring junk games", () => {
-    const t = estimateTimeToProve([...GAMES, JUNK], 156_427_000n, HEAD, NOW);
-    // latest legit game at -600s; one more game (1086 blocks away < 1800/game) at ~3612s cadence
+  it("legacy: projects the next game from the median cadence, ignoring junk games", () => {
+    const t = estimateTimeToProve([...GAMES, JUNK], pt(156_427_000n), HEAD_PT, NOW);
     expect(t.seconds).toBe(3612 - 600);
     expect(t.timestamp).toBe(NOW - 600 + 3612);
   });
-  it("needs several games when the withdrawal is far ahead", () => {
-    const t = estimateTimeToProve(GAMES, 156_425_914n + 4000n, HEAD, NOW);
+  it("legacy: needs several games when the withdrawal is far ahead", () => {
+    const t = estimateTimeToProve(GAMES, pt(156_425_914n + 4000n), HEAD_PT, NOW);
     expect(t.seconds).toBe(3 * 3612 - 600);
   });
+  it("super: projects in seconds of L2 time, ignoring junk games", () => {
+    const one = estimateTimeToProve([...SUPER, SUPER_JUNK], { blockNumber: 0n, timestamp: T0 + 100n }, HEAD_PT, NOW);
+    expect(one.seconds).toBe(3612 - 600);
+    const three = estimateTimeToProve(SUPER, { blockNumber: 0n, timestamp: T0 + 7300n }, HEAD_PT, NOW);
+    expect(three.seconds).toBe(3 * 3612 - 600);
+  });
   it("falls back to an hour with no history and to zero when already covered", () => {
-    expect(estimateTimeToProve([], 1n, HEAD, NOW)).toEqual({ seconds: 3600, timestamp: NOW + 3600 });
-    expect(estimateTimeToProve(GAMES, 156_425_000n, HEAD, NOW).seconds).toBe(0);
+    expect(estimateTimeToProve([], pt(1n), HEAD_PT, NOW)).toEqual({ seconds: 3600, timestamp: NOW + 3600 });
+    expect(estimateTimeToProve(GAMES, pt(156_425_000n), HEAD_PT, NOW).seconds).toBe(0);
+    expect(estimateTimeToProve(SUPER, { blockNumber: 0n, timestamp: T0 - 1n }, HEAD_PT, NOW).seconds).toBe(0);
   });
 });
 
-/** L2 stub whose state yields a deterministic output root. */
+describe("super root decoding (real game 20098)", () => {
+  const g = { rootClaim: SUPER_GAME_20098.rootClaim, extraData: SUPER_GAME_20098.extraData, l2BlockNumber: SUPER_GAME_20098.l2Timestamp };
+  it("decodes the preimage: version 1, timestamp, one chain", () => {
+    const d = decodeSuperRoot(SUPER_GAME_20098.extraData)!;
+    expect(d.version).toBe(1);
+    expect(d.timestamp).toBe(SUPER_GAME_20098.l2Timestamp);
+    expect(d.outputRoots).toEqual([{ chainId: 10n, outputRoot: SUPER_GAME_20098.outputRoot }]);
+  });
+  it("returns the per-chain root only when keccak(extraData) is the root claim and the chain is present", () => {
+    expect(superRootOutputRoot(g, 10n)).toBe(SUPER_GAME_20098.outputRoot);
+    expect(superRootOutputRoot(g, 11n)).toBeNull();
+    expect(superRootOutputRoot({ ...g, rootClaim: `0x${"00".repeat(32)}` }, 10n)).toBeNull();
+    expect(superRootOutputRoot({ ...g, l2BlockNumber: g.l2BlockNumber + 1n }, 10n)).toBeNull();
+    expect(superRootOutputRoot({ ...g, extraData: undefined }, 10n)).toBeNull();
+  });
+  it("rejects malformed preimages", () => {
+    expect(decodeSuperRoot("0x")).toBeNull();
+    expect(decodeSuperRoot(`0x02${SUPER_GAME_20098.extraData.slice(4)}`)).toBeNull();
+    expect(decodeSuperRoot(SUPER_GAME_20098.extraData.slice(0, -2) as Hex)).toBeNull();
+    expect(decodeSuperRoot(pad(toHex(SUPER_GAME_20098.l2Timestamp)))).toBeNull(); // legacy extraData: just the sequence number
+  });
+  it("extracts the proxy address from viem's packed metadata", () => {
+    const metadata = `0x${"00000009"}${SUPER_GAME_20098.createdAt.toString(16).padStart(16, "0")}${SUPER_GAME_20098.proxy.slice(2)}` as Hex;
+    expect(metadata.length).toBe(66);
+    expect(gameProxyAddress(metadata)).toBe(SUPER_GAME_20098.proxy);
+  });
+});
+
+/** L2 stub: 2s blocks on the synthetic clock; state yields a deterministic output root per block. */
 function l2Stub(receipt: TransactionReceipt, opts: { proof?: "ok" | "unsupported"; head?: bigint } = {}): L2StatusReader {
   return {
     getTransactionReceipt: async () => receipt,
     getBlockNumber: async () => opts.head ?? HEAD,
-    getBlock: async ({ blockNumber }) => ({ hash: `0x${blockNumber.toString(16).padStart(64, "a")}`, stateRoot: `0x${"11".repeat(32)}` }),
+    getBlock: async ({ blockNumber }) => ({
+      hash: `0x${blockNumber.toString(16).padStart(64, "a")}`,
+      stateRoot: `0x${"11".repeat(32)}`,
+      timestamp: tsOf(blockNumber),
+    }),
     getProof: async () => {
       if (opts.proof === "unsupported") throw new Error("Invalid parameters were provided to the RPC method.");
       return { storageHash: `0x${"22".repeat(32)}` };
@@ -138,20 +223,63 @@ function l2Stub(receipt: TransactionReceipt, opts: { proof?: "ok" | "unsupported
   };
 }
 
+describe("findL2BlockAtTimestamp", () => {
+  const l2 = l2Stub(receiptWithWithdrawal());
+  it("finds the block carrying an exact timestamp from the 2s estimate", async () => {
+    const b = await findL2BlockAtTimestamp(l2, tsOf(156_300_000n), HEAD_PT);
+    expect(b.number).toBe(156_300_000n);
+    expect(b.timestamp).toBe(tsOf(156_300_000n));
+  });
+  it("bisects when the estimate is off", async () => {
+    const skewedHead: L2Point = { blockNumber: HEAD, timestamp: tsOf(HEAD) + 5000n }; // head clock lies by 5000s
+    const b = await findL2BlockAtTimestamp(l2, tsOf(156_300_000n), skewedHead);
+    expect(b.number).toBe(156_300_000n);
+  });
+  it("throws for a timestamp no block carries, or one after the head", async () => {
+    await expect(findL2BlockAtTimestamp(l2, tsOf(156_300_000n) + 1n, HEAD_PT)).rejects.toThrow(/No L2 block/);
+    await expect(findL2BlockAtTimestamp(l2, tsOf(HEAD) + 2n, HEAD_PT)).rejects.toThrow(/after the L2 head/);
+  });
+});
+
 describe("computeOutputRoot / findProvableGame", () => {
-  it("verifies the newest candidate whose claim matches L2 state and skips mismatches", async () => {
+  it("legacy: verifies the newest candidate whose claim matches L2 state and skips mismatches", async () => {
     const l2 = l2Stub(receiptWithWithdrawal());
     const root19584 = await computeOutputRoot(l2, 156_423_987n);
     const games = [game(19585, 156_425_914n, NOW, `0x${"ff".repeat(32)}`), game(19584, 156_423_987n, NOW - 3600, root19584), JUNK];
-    const g = await findProvableGame(l2, games, 156_423_000n, HEAD);
-    expect(g).toMatchObject({ index: 19584n, verified: true });
+    const g = await findProvableGame(l2, games, pt(156_423_000n), HEAD_PT);
+    expect(g).toMatchObject({ index: 19584n, verified: true, proofBlockNumber: 156_423_987n, expectedOutputRoot: root19584 });
   });
-  it("returns null when nothing covers the block, even with junk games present", async () => {
-    expect(await findProvableGame(l2Stub(receiptWithWithdrawal()), [...GAMES, JUNK], 156_427_000n, HEAD)).toBeNull();
+  it("returns null when nothing covers the withdrawal, even with junk games present", async () => {
+    expect(await findProvableGame(l2Stub(receiptWithWithdrawal()), [...GAMES, JUNK], pt(156_427_000n), HEAD_PT)).toBeNull();
+    expect(await findProvableGame(l2Stub(receiptWithWithdrawal()), [...SUPER, SUPER_JUNK], { blockNumber: HEAD, timestamp: tsOf(HEAD) }, HEAD_PT)).toBeNull();
   });
-  it("falls back to the newest plausible candidate, unverified, when eth_getProof is unavailable", async () => {
-    const g = await findProvableGame(l2Stub(receiptWithWithdrawal(), { proof: "unsupported" }), [...GAMES, JUNK], 156_423_000n, HEAD);
+  it("legacy: falls back to the newest plausible candidate, unverified, when eth_getProof is unavailable", async () => {
+    const g = await findProvableGame(l2Stub(receiptWithWithdrawal(), { proof: "unsupported" }), [...GAMES, JUNK], pt(156_423_000n), HEAD_PT);
     expect(g).toMatchObject({ index: 19585n, verified: false });
+  });
+  it("super: resolves the game's timestamp to a block and verifies the per-chain root, skipping a game whose root is wrong", async () => {
+    const l2 = l2Stub(receiptWithWithdrawal());
+    const blockAt = (t: bigint) => (t - tsOf(0n)) / 2n;
+    const good = superGame(20099, T0 - 3600n, NOW - 4212, await computeOutputRoot(l2, blockAt(T0 - 3600n)));
+    const games = [SUPER[0]!, good, SUPER[2]!, SUPER_JUNK]; // 20100's placeholder root does not match L2 state
+    const g = await findProvableGame(l2, games, { blockNumber: 0n, timestamp: T0 - 7200n }, HEAD_PT);
+    expect(g).toMatchObject({ index: 20099n, verified: true, usesSuperRoots: true, proofBlockNumber: blockAt(T0 - 3600n) });
+    expect(g!.expectedOutputRoot).toBe(superRootOutputRoot(good, 10n));
+  });
+  it("super: never uses a game whose extraData does not decode, unless L1 can supply rootClaimByChainId", async () => {
+    const l2 = l2Stub(receiptWithWithdrawal());
+    const blockAt = (t: bigint) => (t - tsOf(0n)) / 2n;
+    const root = await computeOutputRoot(l2, blockAt(T0));
+    const opaque: GameInfo = { ...superGame(20100, T0, NOW - 600, root), extraData: `0x${"00".repeat(32)}` };
+    const point = { blockNumber: 0n, timestamp: T0 - 10n };
+    expect(await findProvableGame(l2, [opaque], point, HEAD_PT)).toBeNull();
+    const l1 = { getCode: async () => "0x" as const, readContract: async ({ functionName }: { functionName: string }) => (functionName === "rootClaimByChainId" ? root : null) };
+    expect(await findProvableGame(l2, [opaque], point, HEAD_PT, { l1 })).toMatchObject({ index: 20100n, verified: true, expectedOutputRoot: root });
+  });
+  it("super: falls back unverified when eth_getProof is unavailable but the timestamp resolves", async () => {
+    const l2 = l2Stub(receiptWithWithdrawal(), { proof: "unsupported" });
+    const g = await findProvableGame(l2, SUPER, { blockNumber: 0n, timestamp: T0 - 10n }, HEAD_PT);
+    expect(g).toMatchObject({ index: 20100n, verified: false, usesSuperRoots: true });
   });
 });
 
@@ -213,11 +341,27 @@ function revert(info: { errorName?: string; reason?: string }) {
   });
 }
 
+/** Synthetic proxy address per game index, so the stub can answer per-game reads. */
+const proxyFor = (index: bigint): Address => getAddress(`0x${index.toString(16).padStart(40, "0")}`);
+
+/** Serves the factory, the portal and the game proxies for a synthetic game list (legacy = type 8, super = type 9). */
 function l1Stub(state: PortalState, seconds = 100): L1StatusReader {
-  return {
+  const games = state.games ?? [...GAMES, JUNK];
+  const typeOf = (g: GameInfo) => (g.usesSuperRoots ? 9 : 8);
+  const respected = games[0] ? typeOf(games[0]) : 8;
+  const byIndex = (i: bigint) => games.find((g) => g.index === i);
+  const byProxy = (a: Address) => games.find((g) => proxyFor(g.index).toLowerCase() === a.toLowerCase());
+  const maxIndex = games.reduce((m, g) => (g.index > m ? g.index : m), 0n);
+  const stub: L1StatusReader = {
     getCode: async () => "0x60",
-    readContract: async ({ functionName }: { functionName: string }) => {
+    readContract: async ({ address, functionName, args }: { address: Address; functionName: string; args?: readonly unknown[] }) => {
       switch (functionName) {
+        case "gameCount": return maxIndex + 1n;
+        case "respectedGameType": return respected;
+        case "gameAtIndex": { const g = byIndex(args![0] as bigint); return g ? [typeOf(g), g.timestamp, proxyFor(g.index)] : [0, 0n, zeroAddress]; }
+        case "l2SequenceNumber": return byProxy(address)!.l2BlockNumber;
+        case "rootClaim": return byProxy(address)!.rootClaim;
+        case "extraData": { const e = byProxy(address)!.extraData; if (!e) throw new Error("no extraData()"); return e; }
         case "finalizedWithdrawals": return state.finalized ?? false;
         case "numProofSubmitters": return state.submitter ? 1n : 0n;
         case "proofSubmitters": return state.submitter;
@@ -227,17 +371,55 @@ function l1Stub(state: PortalState, seconds = 100): L1StatusReader {
         case "isGameProper": return state.game?.proper ?? true;
         case "isGameRespected": if (state.game?.respected === "reverts") throw new Error("reverted"); return state.game?.respected ?? true;
         case "isGameFinalized": return state.game?.finalized ?? true;
+        case "rootClaimByChainId": throw new Error("not a super game");
         default: throw new Error(`unexpected read ${functionName}`);
       }
     },
-    getGames: async () => state.games ?? [...GAMES, JUNK],
+    multicall: async ({ contracts }) =>
+      Promise.all(
+        contracts.map(async (c) => {
+          try {
+            return { status: "success" as const, result: await stub.readContract(c) };
+          } catch (error) {
+            return { status: "failure" as const, error };
+          }
+        }),
+      ),
     getTimeToFinalize: async () => ({ seconds, timestamp: Date.now() + seconds * 1000 }),
   };
+  return stub;
 }
+
+describe("listRecentGames", () => {
+  it("returns the respected type's games newest first, with packed metadata and the super-root flag", async () => {
+    const games = await listRecentGames(l1Stub({ games: [...SUPER, SUPER_JUNK] }));
+    expect(games.map((g) => g.index)).toEqual([20100n, 20099n, 20098n, 20097n, 20090n]);
+    expect(games.every((g) => g.usesSuperRoots)).toBe(true);
+    expect(games[0]!.extraData).toBe(SUPER[0]!.extraData);
+    expect(games[0]!.rootClaim).toBe(SUPER[0]!.rootClaim);
+    expect(games[0]!.metadata).toBe(packGameMetadata(9, SUPER[0]!.timestamp, proxyFor(20100n)));
+    expect(gameProxyAddress(games[0]!.metadata!)).toBe(proxyFor(20100n));
+  });
+  it("drops games of another type and tolerates proxies without extraData()", async () => {
+    const stray = { ...game(20096, 156_427_000n, NOW - 5000), index: 20096n };
+    const games = await listRecentGames(l1Stub({ games: [...SUPER, stray] }));
+    expect(games.map((g) => g.index)).toEqual([20100n, 20099n, 20098n, 20097n]);
+    const legacy = await listRecentGames(l1Stub({}));
+    expect(legacy.map((g) => g.index)).toEqual([19585n, 19584n, 19583n, 19582n, 19565n]);
+    expect(legacy[0]!.usesSuperRoots).toBe(false);
+    expect(legacy[0]!.extraData).toBeUndefined();
+  });
+  it("only looks back the requested number of factory entries", async () => {
+    const games = await listRecentGames(l1Stub({ games: [...SUPER] }), 2);
+    expect(games.map((g) => g.index)).toEqual([20100n, 20099n]);
+    expect(await listRecentGames(l1Stub({ games: [] }))).toEqual([]);
+  });
+});
 
 describe("getStatus (mocked portal)", () => {
   const hash = FINALIZED_WITHDRAWAL.l2TxHash;
   const opts = { now: () => NOW };
+  // receipt block 156_427_000: its timestamp on the synthetic clock is tsOf(156_427_000n) = tsOf(HEAD) - 700
 
   it("finalized wins before anything else", async () => {
     const s = await getStatus(l1Stub({ finalized: true, submitter: TO }), l2Stub(receiptWithWithdrawal()), hash, opts);
@@ -247,7 +429,7 @@ describe("getStatus (mocked portal)", () => {
     expect(s.withdrawal.withdrawalHash).toBe(FINALIZED_WITHDRAWAL.withdrawalHash);
   });
 
-  it("unproven with no covering game: waiting-to-prove with a cadence-based countdown, junk game ignored", async () => {
+  it("legacy, unproven, no covering game: waiting-to-prove with a cadence-based countdown, junk ignored", async () => {
     const s = await getStatus(l1Stub({}), l2Stub(receiptWithWithdrawal()), hash, opts);
     expect(s.stage).toBe("waiting-to-prove");
     expect(s.secondsRemaining).toBe(3612 - 600);
@@ -255,20 +437,37 @@ describe("getStatus (mocked portal)", () => {
     expect(s.game).toBeUndefined();
   });
 
-  it("unproven with a verified covering game: ready-to-prove carrying the game", async () => {
+  it("legacy, unproven, verified covering game: ready-to-prove carrying the game", async () => {
     const l2 = l2Stub(receiptWithWithdrawal());
     const root = await computeOutputRoot(l2, 156_427_100n);
     const games = [game(19586, 156_427_100n, NOW, root), ...GAMES, JUNK];
     const s = await getStatus(l1Stub({ games }), l2, hash, opts);
     expect(s.stage).toBe("ready-to-prove");
     expect(s.action).toBe("prove");
-    expect(s.game).toMatchObject({ index: 19586n, verified: true });
+    expect(s.game).toMatchObject({ index: 19586n, verified: true, proofBlockNumber: 156_427_100n });
   });
 
-  it("unproven with a covering game whose root claim is wrong: still waiting", async () => {
+  it("legacy, covering game with a wrong root claim: still waiting", async () => {
     const games = [game(19586, 156_427_100n, NOW, `0x${"ee".repeat(32)}`), ...GAMES];
     const s = await getStatus(l1Stub({ games }), l2Stub(receiptWithWithdrawal()), hash, opts);
     expect(s.stage).toBe("waiting-to-prove");
+  });
+
+  it("super, unproven, no game reaches the withdrawal time: waiting-to-prove with a seconds-based countdown", async () => {
+    // SUPER's newest game is at tsOf(HEAD) - 1200; the withdrawal is at tsOf(HEAD) - 700
+    const s = await getStatus(l1Stub({ games: [...SUPER, SUPER_JUNK] }), l2Stub(receiptWithWithdrawal()), hash, opts);
+    expect(s.stage).toBe("waiting-to-prove");
+    expect(s.secondsRemaining).toBe(3612 - 600);
+    expect(s.game).toBeUndefined();
+  });
+
+  it("super, unproven, a verified game covers the withdrawal time: ready-to-prove with the resolved proof block", async () => {
+    const l2 = l2Stub(receiptWithWithdrawal());
+    const covering = superGame(20101, tsOf(156_427_100n), NOW - 60, await computeOutputRoot(l2, 156_427_100n));
+    const s = await getStatus(l1Stub({ games: [covering, ...SUPER, SUPER_JUNK] }), l2, hash, opts);
+    expect(s.stage).toBe("ready-to-prove");
+    expect(s.action).toBe("prove");
+    expect(s.game).toMatchObject({ index: 20101n, verified: true, usesSuperRoots: true, proofBlockNumber: 156_427_100n, l2BlockNumber: tsOf(156_427_100n) });
   });
 
   it("proven and checkWithdrawal passes: ready-to-finalize with the submitter", async () => {
@@ -316,7 +515,7 @@ describe("prove (mocked)", () => {
     const l2 = { ...l2Stub(receiptWithWithdrawal()), buildProveWithdrawal: async () => { throw new Error("should not be called"); } };
     await expect(prove(wallet, l1Stub({}), l2, FINALIZED_WITHDRAWAL.l2TxHash)).rejects.toThrow(NotReadyError);
   });
-  it("builds the proof against the verified game and submits it", async () => {
+  it("legacy: builds the proof against the verified game's block and submits it at the game's index", async () => {
     const l2base = l2Stub(receiptWithWithdrawal());
     const root = await computeOutputRoot(l2base, 156_427_100n);
     const games = [game(19586, 156_427_100n, NOW, root), ...GAMES, JUNK];
@@ -328,5 +527,15 @@ describe("prove (mocked)", () => {
     expect(h).toBe("0xbeef");
     expect(built).toMatchObject({ output: { outputIndex: 19586n, l2BlockNumber: 156_427_100n, outputRoot: root } });
     expect(sent).toMatchObject({ l2OutputIndex: 19586n });
+  });
+  it("super: builds the proof from the block at the game's timestamp, against the per-chain root, at the game's index", async () => {
+    const l2base = l2Stub(receiptWithWithdrawal());
+    const root = await computeOutputRoot(l2base, 156_427_100n);
+    const covering = superGame(20101, tsOf(156_427_100n), NOW - 60, root);
+    let built: unknown;
+    const l2 = { ...l2base, buildProveWithdrawal: async (args: unknown) => { built = args; return { withdrawal, l2OutputIndex: 20101n, outputRootProof: { version: "0x", stateRoot: "0x", messagePasserStorageRoot: "0x", latestBlockhash: "0x" }, withdrawalProof: [] } as never; } };
+    const wallet = { proveWithdrawal: async () => "0xcafe" as Hash };
+    expect(await prove(wallet, l1Stub({ games: [covering, ...SUPER] }), l2, FINALIZED_WITHDRAWAL.l2TxHash)).toBe("0xcafe");
+    expect(built).toMatchObject({ output: { outputIndex: 20101n, l2BlockNumber: 156_427_100n, outputRoot: root } });
   });
 });

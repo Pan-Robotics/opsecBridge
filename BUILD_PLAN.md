@@ -102,5 +102,10 @@ Scripted rehearsal, not Playwright: `scripts/e2e-fork.ts` that against the two f
 | OP token | 0x4200000000000000000000000000000000000042 | must-reject (native, no L1 route) |
 | L2StandardBridge | 0x4200000000000000000000000000000000000010 | write target |
 | L1StandardBridge | 0x99C9fc46f92E8a1c0deC1b1747d010903E884bE1 | escrow holder |
+| FINALIZED_WITHDRAWAL | L2 tx 0xa336d230...aa0a (block 126524755) | historical finalized USDT.e withdrawal; getStatus must say finalized |
+| KNOWN_WITHDRAWAL | L2 tx 0x8bd2da72...808d (block 126531763) | findWithdrawals ground truth in a narrow window |
+| ARROW_HOLDER | 0x8645815DB6fdfdD412AE44A493037fc611E81B4a | EOA impersonated on the OP fork |
+| SUPER_GAME_20098 | proxy 0x786DB3BAA6A692253271BC029d42Ffec8814fF7f | real super-root game (type 9): preimage decode and per-chain root fixture |
+| PROVABLE_WITHDRAWAL | L2 tx 0x4d3ec40e...80aa (block 157338225) | real post-super-root ARROW withdrawal; must never report waiting-to-prove |
 
 Add new fixtures here with a one-line reason; tests import from `test/fixtures.ts` (create it in Phase 2 when second test file appears).

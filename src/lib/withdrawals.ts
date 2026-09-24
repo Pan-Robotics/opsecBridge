@@ -12,15 +12,21 @@
  * satisfies them.
  *
  * Why not viem's getWithdrawalStatus / waitToProve: dispute games are
- * permissionless. The fork tests found a game on OP Mainnet (index 19565)
- * whose claimed L2 block is a timestamp-sized number; viem's getGame picks any
- * game numerically above the withdrawal block, so every fresh withdrawal
- * looked "ready-to-prove" and a prove tx would have targeted a junk root.
- * viem also reports a proven withdrawal as "waiting-to-prove" once its game
- * falls out of the last N games. Here games must (a) cover the withdrawal
- * block, (b) not claim a block beyond the L2 head, and (c) when the RPC can
- * serve eth_getProof, carry a root claim that matches the L2 state we compute.
- * Proven withdrawals are classified from the portal's own checkWithdrawal.
+ * permissionless and viem's getGame picks any game whose sequence number is
+ * above the withdrawal's, so one junk game makes every fresh withdrawal look
+ * "ready-to-prove" and a prove tx would target a bogus root. viem also reports
+ * a proven withdrawal as "waiting-to-prove" once its game falls out of the
+ * last N games. Here games must (a) cover the withdrawal, (b) not claim a
+ * sequence beyond the L2 head, and (c) when the RPC can serve eth_getProof,
+ * commit to an output root that matches the L2 state we compute. Proven
+ * withdrawals are classified from the portal's own checkWithdrawal.
+ *
+ * Two game families exist. Legacy types sequence by L2 block number and their
+ * root claim is the output root. Super-root types (OP Mainnet since Sep 2026,
+ * game type 9) sequence by L2 TIMESTAMP; the root claim is keccak of a
+ * preimage the game stores as extraData (version, timestamp, per-chain output
+ * roots), and the portal proves against the per-chain root of the L2 block
+ * whose timestamp equals the game's. `L2Point` carries both units.
  *
  * Chain constants come from viem/chains (optimism.contracts). Never hardcode.
  */
@@ -40,7 +46,7 @@ import {
   zeroHash,
 } from "viem";
 import { optimism } from "viem/chains";
-import { getWithdrawals } from "viem/op-stack";
+import { getWithdrawals, isSuperGameType } from "viem/op-stack";
 import { L2_STANDARD_BRIDGE, type ChainReader } from "./resolver.js";
 
 // ---------------------------------------------------------------------------
@@ -51,6 +57,8 @@ import { L2_STANDARD_BRIDGE, type ChainReader } from "./resolver.js";
 export const OPTIMISM_PORTAL: Address = optimism.contracts.portal[1].address;
 /** L2ToL1MessagePasser predeploy; its storage root is part of every output root. */
 export const L2_TO_L1_MESSAGE_PASSER: Address = optimism.contracts.l2ToL1MessagePasser.address;
+/** DisputeGameFactory on Ethereum for OP Mainnet (from viem/chains). */
+export const DISPUTE_GAME_FACTORY: Address = optimism.contracts.disputeGameFactory[1].address;
 
 /** L2StandardBridge surface we touch. Both events fire on every ERC-20 withdrawal. */
 export const L2_STANDARD_BRIDGE_ABI = parseAbi([
@@ -69,6 +77,7 @@ const portalAbi = parseAbi([
   "function provenWithdrawals(bytes32, address) view returns (address disputeGameProxy, uint64 timestamp)",
   "function checkWithdrawal(bytes32 _withdrawalHash, address _proofSubmitter) view",
   "function anchorStateRegistry() view returns (address)",
+  "function respectedGameType() view returns (uint32)",
   "error OptimismPortal_Unproven()",
   "error OptimismPortal_ProofNotOldEnough()",
   "error OptimismPortal_InvalidRootClaim()",
@@ -80,6 +89,21 @@ const portalAbi = parseAbi([
   "error Blacklisted()",
   "error InvalidDisputeGame()",
   "error ProposalNotValidated()",
+]);
+
+/** Super-root dispute game proxies expose the per-chain output root the portal proves against. */
+const superGameAbi = parseAbi(["function rootClaimByChainId(uint256) view returns (bytes32)"]);
+
+const factoryAbi = parseAbi([
+  "function gameCount() view returns (uint256)",
+  "function gameAtIndex(uint256 _index) view returns (uint32 gameType, uint64 timestamp, address proxy)",
+]);
+
+/** What every dispute game (legacy or super) exposes. l2SequenceNumber is a block number or a timestamp. */
+const gameAbi = parseAbi([
+  "function l2SequenceNumber() view returns (uint256)",
+  "function rootClaim() view returns (bytes32)",
+  "function extraData() view returns (bytes)",
 ]);
 
 const anchorRegistryAbi = parseAbi([
@@ -94,7 +118,12 @@ export const WITHDRAW_MIN_GAS_LIMIT = 200_000;
 /** Largest block range public OP RPCs accept for eth_getLogs (mainnet.optimism.io, drpc free). */
 export const LOG_CHUNK_SIZE = 10_000n;
 
-/** How many recent dispute games to consider. ~1 game/hour on OP Mainnet. */
+/**
+ * How many recent DisputeGameFactory entries to scan for games of the respected
+ * type. ~1 game/hour on OP Mainnet. Bounded on purpose: the factory's own
+ * findLatestGames walks the whole list until it finds N matches, which right
+ * after a game-type switch means every game ever created.
+ */
 export const DEFAULT_GAME_LIMIT = 100;
 /** How many candidate games to verify against L2 state before giving up. */
 export const DEFAULT_VERIFY_GAMES = 3;
@@ -126,16 +155,50 @@ export type WithdrawalStage =
 
 export type WithdrawalAction = "prove" | "finalize";
 
-/** A dispute game as viem's getGames returns it (l2BlockNumber is the game's l2SequenceNumber). */
+/**
+ * A dispute game as viem's getGames returns it. `l2BlockNumber` is the game's
+ * l2SequenceNumber: an L2 block number for legacy game types, an L2 TIMESTAMP
+ * for super-root game types (`usesSuperRoots`).
+ */
 export interface GameInfo {
   index: bigint;
   l2BlockNumber: bigint;
   rootClaim: Hex;
+  /** L1 creation time of the game (unix seconds). */
+  timestamp: bigint;
+  usesSuperRoots?: boolean;
+  /** Super games: the super-root preimage (version, timestamp, per-chain output roots). */
+  extraData?: Hex;
+  /** Packed (gameType, timestamp, proxy address); the proxy is the last 20 bytes. */
+  metadata?: Hex;
+}
+
+/** Where something sits on L2, in both units games can sequence by. */
+export interface L2Point {
+  blockNumber: bigint;
   timestamp: bigint;
 }
 
+export interface L2Block {
+  number: bigint;
+  hash: Hex | null;
+  stateRoot: Hex;
+  timestamp: bigint;
+}
+
+/** Decoded super root v1 preimage. */
+export interface SuperRoot {
+  version: number;
+  timestamp: bigint;
+  outputRoots: { chainId: bigint; outputRoot: Hex }[];
+}
+
 export interface ProvableGame extends GameInfo {
-  /** True when the root claim matched the output root computed from L2 state. */
+  /** The L2 block the proof is built from: the game's block, or the block at its timestamp for super games. */
+  proofBlockNumber: bigint;
+  /** The output root the portal will compare the proof against. */
+  expectedOutputRoot: Hex;
+  /** True when expectedOutputRoot matched the output root computed from L2 state. */
   verified: boolean;
 }
 
@@ -218,12 +281,24 @@ export interface L2ReceiptReader {
 
 export interface L2StatusReader extends L2ReceiptReader {
   getBlockNumber(): Promise<bigint>;
-  getBlock(args: { blockNumber: bigint }): Promise<{ hash: Hex | null; stateRoot: Hex }>;
+  getBlock(args: { blockNumber: bigint }): Promise<{ hash: Hex | null; stateRoot: Hex; timestamp: bigint }>;
   getProof(args: { address: Address; storageKeys: Hex[]; blockNumber: bigint }): Promise<{ storageHash: Hex }>;
 }
 
+export interface MulticallCall {
+  address: Address;
+  abi: any;
+  functionName: string;
+  args?: readonly unknown[];
+}
+export interface MulticallResult {
+  status: "success" | "failure";
+  result?: unknown;
+  error?: unknown;
+}
+
 export interface L1StatusReader extends ChainReader {
-  getGames(args: { targetChain: typeof optimism; limit?: number }): Promise<readonly GameInfo[]>;
+  multicall(args: { contracts: readonly MulticallCall[]; allowFailure: true }): Promise<readonly MulticallResult[]>;
   getTimeToFinalize(args: { withdrawalHash: Hash; targetChain: typeof optimism }): Promise<Timing>;
 }
 
@@ -282,10 +357,20 @@ export interface LogReader {
 }
 
 export interface StatusOptions {
+  /** DisputeGameFactory entries to look back. Default DEFAULT_GAME_LIMIT. */
   gameLimit?: number;
   verifyGames?: number;
   /** Unix seconds; injectable for tests. */
   now?: () => number;
+}
+
+export interface FindGameOptions {
+  /** How many candidates to verify before giving up. Default DEFAULT_VERIFY_GAMES. */
+  verify?: number;
+  /** Chain whose per-chain root a super game must carry. Default OP Mainnet. */
+  chainId?: bigint;
+  /** When given, a super game whose extraData does not decode is asked for rootClaimByChainId on L1. */
+  l1?: ChainReader;
 }
 
 // ---------------------------------------------------------------------------
@@ -370,13 +455,24 @@ function byIndexDesc(a: GameInfo, b: GameInfo): number {
   return a.index === b.index ? 0 : a.index > b.index ? -1 : 1;
 }
 
+function maxBig(a: bigint, b: bigint): bigint {
+  return a > b ? a : b;
+}
+
+/** The unit a game sequences in: a point's timestamp for super games, its block number otherwise. */
+export function sequenceOf(game: Pick<GameInfo, "usesSuperRoots">, point: L2Point): bigint {
+  return game.usesSuperRoots ? point.timestamp : point.blockNumber;
+}
+
 /**
- * Games that could carry this withdrawal: they claim a block at or after the
- * withdrawal's block, and not beyond the L2 head (a claim about a block that
+ * Games that could carry this withdrawal: they claim a sequence at or after the
+ * withdrawal's, and not beyond the L2 head (a claim about a block or a time that
  * does not exist yet is junk by construction). Newest first.
  */
-export function selectCandidateGames<G extends GameInfo>(games: readonly G[], l2BlockNumber: bigint, l2Head: bigint): G[] {
-  return games.filter((g) => g.l2BlockNumber >= l2BlockNumber && g.l2BlockNumber <= l2Head).sort(byIndexDesc);
+export function selectCandidateGames<G extends GameInfo>(games: readonly G[], point: L2Point, head: L2Point): G[] {
+  return games
+    .filter((g) => g.l2BlockNumber >= sequenceOf(g, point) && g.l2BlockNumber <= sequenceOf(g, head))
+    .sort(byIndexDesc);
 }
 
 function median(xs: number[]): number {
@@ -387,31 +483,145 @@ function median(xs: number[]): number {
 }
 
 /**
- * ETA until a game covering the withdrawal block should exist, from the cadence
- * of recent legitimate games. Pure. Falls back to one hour / 1800 blocks per
- * game when there is too little history.
+ * ETA until a game covering the withdrawal should exist, from the cadence of
+ * recent legitimate games. Pure. Falls back to one game per hour (1800 blocks
+ * or 3600 seconds of sequence) when there is too little history.
  */
-export function estimateTimeToProve(games: readonly GameInfo[], l2BlockNumber: bigint, l2Head: bigint, nowSec: number): Timing {
-  const legit = games.filter((g) => g.l2BlockNumber <= l2Head).sort(byIndexDesc);
+export function estimateTimeToProve(games: readonly GameInfo[], point: L2Point, head: L2Point, nowSec: number): Timing {
+  const legit = games.filter((g) => g.l2BlockNumber <= sequenceOf(g, head)).sort(byIndexDesc);
   const latest = legit[0];
   if (!latest) return { seconds: 3600, timestamp: nowSec + 3600 };
-  if (latest.l2BlockNumber >= l2BlockNumber) return { seconds: 0, timestamp: nowSec };
+  const target = sequenceOf(latest, point);
+  if (latest.l2BlockNumber >= target) return { seconds: 0, timestamp: nowSec };
 
   const tsDeltas: number[] = [];
-  const blockDeltas: number[] = [];
+  const seqDeltas: number[] = [];
   for (let i = 0; i + 1 < legit.length && i < 20; i++) {
     const a = legit[i]!;
     const b = legit[i + 1]!;
     if (a.timestamp > b.timestamp && a.l2BlockNumber > b.l2BlockNumber) {
       tsDeltas.push(Number(a.timestamp - b.timestamp));
-      blockDeltas.push(Number(a.l2BlockNumber - b.l2BlockNumber));
+      seqDeltas.push(Number(a.l2BlockNumber - b.l2BlockNumber));
     }
   }
   const interval = median(tsDeltas) || 3600;
-  const blocksPerGame = median(blockDeltas) || 1800;
-  const gamesNeeded = Math.max(1, Math.ceil(Number(l2BlockNumber - latest.l2BlockNumber) / blocksPerGame));
+  const seqPerGame = median(seqDeltas) || (latest.usesSuperRoots ? 3600 : 1800);
+  const gamesNeeded = Math.max(1, Math.ceil(Number(target - latest.l2BlockNumber) / seqPerGame));
   const eta = Number(latest.timestamp) + gamesNeeded * interval;
   return { seconds: Math.max(0, Math.ceil(eta - nowSec)), timestamp: eta };
+}
+
+/** Super root v1 preimage: 0x01 || uint64 timestamp || (uint256 chainId || bytes32 outputRoot)+. Null if malformed. */
+export function decodeSuperRoot(extraData: Hex): SuperRoot | null {
+  const hex = extraData.slice(2).toLowerCase();
+  if (hex.length < 18 + 128 || (hex.length - 18) % 128 !== 0) return null;
+  if (hex.slice(0, 2) !== "01") return null;
+  const timestamp = BigInt(`0x${hex.slice(2, 18)}`);
+  const outputRoots: SuperRoot["outputRoots"] = [];
+  for (let i = 18; i < hex.length; i += 128)
+    outputRoots.push({ chainId: BigInt(`0x${hex.slice(i, i + 64)}`), outputRoot: `0x${hex.slice(i + 64, i + 128)}` });
+  return { version: 1, timestamp, outputRoots };
+}
+
+/**
+ * The per-chain output root a super game commits to for `chainId`: what the
+ * game contract's rootClaimByChainId() returns and what the portal proves
+ * against. The game stores the preimage as extraData and keccak of it must
+ * equal the root claim. Null when the game does not decode as a super root
+ * carrying this chain.
+ */
+export function superRootOutputRoot(game: Pick<GameInfo, "rootClaim" | "extraData" | "l2BlockNumber">, chainId: bigint): Hex | null {
+  if (!game.extraData) return null;
+  const decoded = decodeSuperRoot(game.extraData);
+  if (!decoded || decoded.timestamp !== game.l2BlockNumber) return null;
+  if (keccak256(game.extraData).toLowerCase() !== game.rootClaim.toLowerCase()) return null;
+  return decoded.outputRoots.find((o) => o.chainId === chainId)?.outputRoot ?? null;
+}
+
+/** Dispute game proxy address from viem's packed metadata (gameType, timestamp, address). */
+export function gameProxyAddress(metadata: Hex): Address {
+  return getAddress(`0x${metadata.slice(26)}`);
+}
+
+/** The factory's packed GameId: uint32 gameType || uint64 timestamp || address proxy. */
+export function packGameMetadata(gameType: number, timestamp: bigint, proxy: Address): Hex {
+  return `0x${gameType.toString(16).padStart(8, "0")}${timestamp.toString(16).padStart(16, "0")}${proxy.slice(2).toLowerCase()}`;
+}
+
+/**
+ * The most recent dispute games of the portal's respected type, newest first,
+ * in the shape viem's getGames returns. Scans the last `lookback` factory
+ * entries with two multicalls instead of the factory's unbounded search.
+ */
+export async function listRecentGames(l1: L1StatusReader, lookback = DEFAULT_GAME_LIMIT): Promise<GameInfo[]> {
+  const [count, respected] = (await Promise.all([
+    l1.readContract({ address: DISPUTE_GAME_FACTORY, abi: factoryAbi, functionName: "gameCount" }),
+    l1.readContract({ address: OPTIMISM_PORTAL, abi: portalAbi, functionName: "respectedGameType" }),
+  ])) as [bigint, number];
+  if (count === 0n) return [];
+  const first = count > BigInt(lookback) ? count - BigInt(lookback) : 0n;
+  const indices: bigint[] = [];
+  for (let i = count - 1n; i >= first; i--) indices.push(i);
+
+  const heads = await l1.multicall({
+    allowFailure: true,
+    contracts: indices.map((i) => ({ address: DISPUTE_GAME_FACTORY, abi: factoryAbi, functionName: "gameAtIndex", args: [i] })),
+  });
+  const picked: { index: bigint; gameType: number; timestamp: bigint; proxy: Address }[] = [];
+  heads.forEach((h, k) => {
+    if (h.status !== "success") return;
+    const [gameType, timestamp, proxy] = h.result as [number, bigint, Address];
+    if (gameType === respected) picked.push({ index: indices[k]!, gameType, timestamp, proxy });
+  });
+  if (picked.length === 0) return [];
+
+  const fields = ["l2SequenceNumber", "rootClaim", "extraData"] as const;
+  const details = await l1.multicall({
+    allowFailure: true,
+    contracts: picked.flatMap((g) => fields.map((functionName) => ({ address: g.proxy, abi: gameAbi, functionName }))),
+  });
+  const usesSuperRoots = isSuperGameType(respected);
+  const out: GameInfo[] = [];
+  picked.forEach((g, k) => {
+    const seq = details[3 * k];
+    const root = details[3 * k + 1];
+    const extra = details[3 * k + 2];
+    if (seq?.status !== "success" || root?.status !== "success") return;
+    out.push({
+      index: g.index,
+      l2BlockNumber: seq.result as bigint,
+      rootClaim: root.result as Hex,
+      timestamp: g.timestamp,
+      usesSuperRoots,
+      extraData: extra?.status === "success" ? (extra.result as Hex) : undefined,
+      metadata: packGameMetadata(g.gameType, g.timestamp, g.proxy),
+    });
+  });
+  return out;
+}
+
+/**
+ * The L2 block whose timestamp is exactly `timestamp`. Starts from a 2s-block
+ * estimate and bisects; throws when no block carries that timestamp.
+ */
+export async function findL2BlockAtTimestamp(l2: L2StatusReader, timestamp: bigint, head: L2Point): Promise<L2Block> {
+  if (timestamp > head.timestamp) throw new Error(`L2 timestamp ${timestamp} is after the L2 head.`);
+  let lo = 0n;
+  let hi = head.blockNumber;
+  let guess = head.blockNumber - (head.timestamp - timestamp) / 2n;
+  for (let i = 0; i < 64 && lo <= hi; i++) {
+    if (guess < lo || guess > hi) guess = lo + (hi - lo) / 2n;
+    const b = await l2.getBlock({ blockNumber: guess });
+    if (b.timestamp === timestamp) return { ...b, number: guess };
+    if (b.timestamp < timestamp) {
+      lo = guess + 1n;
+      guess += maxBig(1n, (timestamp - b.timestamp) / 2n);
+    } else {
+      hi = guess - 1n;
+      guess -= maxBig(1n, (b.timestamp - timestamp) / 2n);
+    }
+  }
+  throw new Error(`No L2 block has timestamp ${timestamp}.`);
 }
 
 /** Output root v0 for an L2 block: keccak(version, stateRoot, messagePasserStorageRoot, blockHash). */
@@ -430,29 +640,66 @@ export async function computeOutputRoot(l2: L2StatusReader, blockNumber: bigint)
 }
 
 /**
- * Newest candidate game whose root claim matches the L2 state, verifying up to
- * `verify` candidates. If the RPC cannot serve eth_getProof, the newest
- * plausible candidate is returned unverified. Null when nothing covers the block.
+ * Newest candidate game whose committed output root matches the L2 state,
+ * verifying up to `verify` candidates. Super games are resolved to the L2
+ * block at their timestamp first. If the RPC cannot serve eth_getProof, the
+ * newest plausible candidate is returned unverified. Null when nothing covers
+ * the withdrawal.
  */
 export async function findProvableGame(
   l2: L2StatusReader,
   games: readonly GameInfo[],
-  l2BlockNumber: bigint,
-  l2Head: bigint,
-  verify = DEFAULT_VERIFY_GAMES,
+  point: L2Point,
+  head: L2Point,
+  opts: FindGameOptions = {},
 ): Promise<ProvableGame | null> {
-  const candidates = selectCandidateGames(games, l2BlockNumber, l2Head);
+  const verify = Math.max(1, opts.verify ?? DEFAULT_VERIFY_GAMES);
+  const chainId = opts.chainId ?? BigInt(optimism.id);
+  const candidates = selectCandidateGames(games, point, head);
   let unverified: ProvableGame | null = null;
-  for (const g of candidates.slice(0, Math.max(1, verify))) {
-    const info: GameInfo = { index: g.index, l2BlockNumber: g.l2BlockNumber, rootClaim: g.rootClaim, timestamp: g.timestamp };
+  for (const g of candidates.slice(0, verify)) {
+    let proofBlockNumber: bigint;
+    let expectedOutputRoot: Hex | null;
+    if (g.usesSuperRoots) {
+      expectedOutputRoot = superRootOutputRoot(g, chainId);
+      if (!expectedOutputRoot && opts.l1 && g.metadata) {
+        expectedOutputRoot = await opts.l1
+          .readContract({ address: gameProxyAddress(g.metadata), abi: superGameAbi, functionName: "rootClaimByChainId", args: [chainId] })
+          .catch(() => null);
+      }
+      if (!expectedOutputRoot) continue;
+      try {
+        proofBlockNumber = (await findL2BlockAtTimestamp(l2, g.l2BlockNumber, head)).number;
+      } catch {
+        continue;
+      }
+    } else {
+      proofBlockNumber = g.l2BlockNumber;
+      expectedOutputRoot = g.rootClaim;
+    }
+    const info: Omit<ProvableGame, "verified"> = { ...g, proofBlockNumber, expectedOutputRoot };
     try {
-      const root = await computeOutputRoot(l2, g.l2BlockNumber);
-      if (root.toLowerCase() === g.rootClaim.toLowerCase()) return { ...info, verified: true };
+      const root = await computeOutputRoot(l2, proofBlockNumber);
+      if (root.toLowerCase() === expectedOutputRoot.toLowerCase()) return { ...info, verified: true };
     } catch {
       unverified ??= { ...info, verified: false };
     }
   }
   return unverified;
+}
+
+/** Games, the withdrawal's L2 point, the L2 head, and the game to prove against (if any). */
+async function locateGame(l1: L1StatusReader, l2: L2StatusReader, receipt: TransactionReceipt, opts: StatusOptions) {
+  const [games, headNumber, pointBlock] = await Promise.all([
+    listRecentGames(l1, opts.gameLimit ?? DEFAULT_GAME_LIMIT),
+    l2.getBlockNumber(),
+    l2.getBlock({ blockNumber: receipt.blockNumber }),
+  ]);
+  const headBlock = await l2.getBlock({ blockNumber: headNumber });
+  const head: L2Point = { blockNumber: headNumber, timestamp: headBlock.timestamp };
+  const point: L2Point = { blockNumber: receipt.blockNumber, timestamp: pointBlock.timestamp };
+  const game = await findProvableGame(l2, games, point, head, { verify: opts.verifyGames ?? DEFAULT_VERIFY_GAMES, l1 });
+  return { games, head, point, game };
 }
 
 // ---------------------------------------------------------------------------
@@ -605,18 +852,14 @@ export async function getStatus(
     return status;
   }
 
-  const [games, l2Head] = await Promise.all([
-    l1.getGames({ targetChain: optimism, limit: opts.gameLimit ?? DEFAULT_GAME_LIMIT }),
-    l2.getBlockNumber(),
-  ]);
-  const game = await findProvableGame(l2, games, receipt.blockNumber, l2Head, opts.verifyGames ?? DEFAULT_VERIFY_GAMES);
+  const { games, head, point, game } = await locateGame(l1, l2, receipt, opts);
   if (game) {
     const status = mapStatus("ready-to-prove", undefined, base, nowSec);
     status.game = game;
     if (!game.verified) status.detail = "The RPC could not serve eth_getProof, so the game's root claim was not verified locally.";
     return status;
   }
-  return mapStatus("waiting-to-prove", estimateTimeToProve(games, receipt.blockNumber, l2Head, nowSec), base, nowSec);
+  return mapStatus("waiting-to-prove", estimateTimeToProve(games, point, head, nowSec), base, nowSec);
 }
 
 // ---------------------------------------------------------------------------
@@ -635,16 +878,14 @@ export async function prove(
   opts: Pick<StatusOptions, "gameLimit" | "verifyGames"> = {},
 ): Promise<Hash> {
   const { receipt, withdrawal } = await loadWithdrawal(l2Public, l2TxHash);
-  const [games, l2Head] = await Promise.all([
-    l1Public.getGames({ targetChain: optimism, limit: opts.gameLimit ?? DEFAULT_GAME_LIMIT }),
-    l2Public.getBlockNumber(),
-  ]);
-  const game = await findProvableGame(l2Public, games, receipt.blockNumber, l2Head, opts.verifyGames ?? DEFAULT_VERIFY_GAMES);
+  const { game } = await locateGame(l1Public, l2Public, receipt, opts);
   if (!game) throw new NotReadyError("No dispute game covers this withdrawal yet. Wait for the next state root, then prove.");
+  // The proof is built from the block the game commits to (resolved by timestamp
+  // for super games) and submitted against the game's index.
   const output: ProveOutput = {
-    l2BlockNumber: game.l2BlockNumber,
+    l2BlockNumber: game.proofBlockNumber,
     outputIndex: game.index,
-    outputRoot: game.rootClaim,
+    outputRoot: game.expectedOutputRoot,
     timestamp: game.timestamp,
   };
   const args = await l2Public.buildProveWithdrawal({ withdrawal, output });

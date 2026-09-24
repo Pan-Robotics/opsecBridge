@@ -105,8 +105,9 @@ export default function WithdrawalCard({ l2TxHash, hint }: { l2TxHash: Hash; hin
             {status.data.detail && <p className="mb-3 text-xs text-amber-200">{status.data.detail}</p>}
             {status.data.game && (
               <p className="mb-3 text-xs text-muted">
-                Proof target: dispute game #{status.data.game.index.toString()} at L2 block {status.data.game.l2BlockNumber.toString()}
-                {status.data.game.verified ? ", root claim verified against L2 state." : "."}
+                Proof target: dispute game #{status.data.game.index.toString()}, L2 block {status.data.game.proofBlockNumber.toString()}
+                {status.data.game.usesSuperRoots ? ` (super root at L2 time ${status.data.game.l2BlockNumber.toString()})` : ""}
+                {status.data.game.verified ? ", output root verified against L2 state." : "."}
               </p>
             )}
             {status.data.action && <ActionButton action={status.data.action} l2TxHash={l2TxHash} onDone={() => void status.refetch()} />}

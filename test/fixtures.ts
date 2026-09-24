@@ -2,9 +2,9 @@
  * Fixture registry: single source of truth for every test tier.
  * Mirrors the table in BUILD_PLAN.md. Add a one-line reason for each entry.
  * All values are real OP Mainnet / Ethereum state, verified against public RPCs
- * on 2026-09-03. Never edit an address to make a test pass; fix the code.
+ * on 2026-09-03 and 2026-09-24. Never edit an address to make a test pass; fix the code.
  */
-import type { Address, Hash } from "viem";
+import type { Address, Hash, Hex } from "viem";
 
 // Fork endpoints (scripts/forks.sh)
 export const L1_FORK_RPC = "http://127.0.0.1:8545";
@@ -64,3 +64,44 @@ export const KNOWN_WITHDRAWAL = {
  * buildWithdrawTx end to end. Largest EOA holder per explorer.optimism.io.
  */
 export const ARROW_HOLDER: Address = "0x8645815DB6fdfdD412AE44A493037fc611E81B4a"; // EOA, 10,000,000 ARROW (explorer.optimism.io, 2026-09-03)
+
+// Super-root era (portal 5.8.0, respected game type 9 = SUPER_CANNON_KONA, observed 2026-09-24)
+/**
+ * A real super-root dispute game. l2SequenceNumber() is an L2 TIMESTAMP;
+ * extraData is the super-root preimage (0x01 || uint64 timestamp || uint256 chainId || bytes32 outputRoot)
+ * and keccak256(extraData) == rootClaim. rootClaimByChainId(10) equals the output
+ * root v0 of the L2 block at that timestamp, verified against eth_getProof.
+ */
+export const SUPER_GAME_20098 = {
+  index: 20098n,
+  proxy: "0x786DB3BAA6A692253271BC029d42Ffec8814fF7f" as Address,
+  gameType: 9,
+  /** 2026-09-24T19:44:29Z */
+  l2Timestamp: 1790279069n,
+  /** createdAt on L1, 2026-09-24T20:04:23Z */
+  createdAt: 1790280263n,
+  rootClaim: "0xb9212ce5a452abedce9bbc7148e6e6aefc51b6c41ac776b096a06aff81f0df29" as Hex,
+  extraData:
+    "0x01000000006ab57d9d000000000000000000000000000000000000000000000000000000000000000ac9fe0ffbb256ef5da5480b993450d020447c1fecb6c303e9e52cc947e6cd0e5f" as Hex,
+  outputRoot: "0xc9fe0ffbb256ef5da5480b993450d020447c1fecb6c303e9e52cc947e6cd0e5f" as Hex,
+  /** The L2 block whose timestamp is l2Timestamp. */
+  l2Block: 157340146n,
+} as const;
+
+/**
+ * A real ARROW withdrawal initiated after the super-root switch (2026-09-24 18:40 UTC).
+ * Covered by SUPER_GAME_20098 and every later game, so it must never report
+ * "waiting-to-prove" again; later stages depend on its owner proving it.
+ */
+export const PROVABLE_WITHDRAWAL = {
+  l2TxHash: "0x4d3ec40e37e5bdd0023b347a55e4d8c3a8cedf5e1f760260d6e29835c73380aa" as Hash,
+  l2Block: 157338225n,
+  /** 2026-09-24T18:40:27Z */
+  l2Timestamp: 1790275227n,
+  from: "0x6c39d246A9d8EB2E02305042d5A8D7382296F71f" as Address,
+  to: "0x6c39d246A9d8EB2E02305042d5A8D7382296F71f" as Address,
+  l2Token: ARROW_L2,
+  l1Token: ARROW_L1,
+  amount: 19588910000000000000000n,
+  withdrawalHash: "0x36db4441c4a5288d6d05b7caaa5a065b93eb8262aab726ea001e6935beb36ae6" as Hash,
+} as const;

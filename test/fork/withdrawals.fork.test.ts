@@ -6,6 +6,8 @@
  *   2. findWithdrawals locates a pinned historical withdrawal
  *   3. getStatus reports "finalized" for a pinned finalized withdrawal
  *   4. getStatus reports "waiting-to-prove" for a withdrawal newer than any dispute game
+ *   5. dispute-game selection holds against today's real games (super roots since Sep 2026)
+ *   6. a real post-switch withdrawal is covered by a verified game
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import {
@@ -16,6 +18,7 @@ import {
   encodeFunctionData,
   decodeEventLog,
   erc20Abi,
+  parseAbi,
   type Hash,
   type Hex,
 } from "viem";
@@ -29,8 +32,13 @@ import {
   parseBridgeTransfer,
   selectCandidateGames,
   findProvableGame,
+  sequenceOf,
+  superRootOutputRoot,
+  computeOutputRoot,
+  listRecentGames,
   L2_STANDARD_BRIDGE_ABI,
   OPTIMISM_PORTAL,
+  type L2Point,
 } from "../../src/lib/withdrawals.js";
 import { resolveRoute } from "../../src/lib/resolver.js";
 import {
@@ -42,6 +50,8 @@ import {
   L2_STANDARD_BRIDGE,
   FINALIZED_WITHDRAWAL,
   KNOWN_WITHDRAWAL,
+  PROVABLE_WITHDRAWAL,
+  SUPER_GAME_20098,
 } from "../fixtures.js";
 
 /** anvil answers forked reads by fetching storage upstream; dispute-game scans take minutes cold. */
@@ -183,20 +193,77 @@ describe("getStatus on a historical finalized withdrawal", () => {
 });
 
 describe("dispute-game selection against real games", () => {
-  it("never selects a game claiming a block beyond the L2 head, and verifies a real one against L2 state", async () => {
-    const [games, head] = await Promise.all([l1.getGames({ targetChain: optimism, limit: 100 }), l2.getBlockNumber()]);
-    expect(games.length).toBeGreaterThan(10);
-    const junk = games.filter((g) => g.l2BlockNumber > head);
-    const legit = games.filter((g) => g.l2BlockNumber <= head);
-    expect(legit.length).toBeGreaterThan(5);
-    // nothing covers a block newer than every legitimate game, whatever junk exists
+  it("never selects a game claiming a sequence beyond the L2 head, and verifies a real one against L2 state", async () => {
+    const [games, headNumber] = await Promise.all([listRecentGames(l1, 200), l2.getBlockNumber()]);
+    const headBlock = await l2.getBlock({ blockNumber: headNumber });
+    const head: L2Point = { blockNumber: headNumber, timestamp: headBlock.timestamp };
+    // the respected type switched to 9 on 2026-09-24, so only hours' worth of games exist at first
+    expect(games.length).toBeGreaterThanOrEqual(3);
+    const legit = games.filter((g) => g.l2BlockNumber <= sequenceOf(g, head));
+    const junk = games.filter((g) => !legit.includes(g));
+    expect(legit.length).toBeGreaterThanOrEqual(3);
     const newest = legit.reduce((a, b) => (a.l2BlockNumber > b.l2BlockNumber ? a : b));
-    expect(selectCandidateGames(games, newest.l2BlockNumber + 1n, head)).toEqual([]);
-    expect(selectCandidateGames(games, newest.l2BlockNumber + 1n, head).some((g) => junk.includes(g))).toBe(false);
-    // a block just before the newest legitimate game is covered by it, and its root claim checks out
-    const g = await findProvableGame(l2, games, newest.l2BlockNumber - 1n, head, 3);
+    // OP Mainnet has been on super roots (game type 9, timestamp sequencing) since Sep 2026
+    expect(newest.usesSuperRoots).toBe(true);
+    // a withdrawal newer than every legitimate game is uncovered, whatever junk exists
+    const beyond: L2Point = { blockNumber: head.blockNumber, timestamp: newest.l2BlockNumber + 2n };
+    expect(selectCandidateGames(games, beyond, head)).toEqual([]);
+    const everything = selectCandidateGames(games, { blockNumber: 0n, timestamp: 0n }, head);
+    expect(junk.some((g) => everything.includes(g))).toBe(false);
+    // a withdrawal just before the newest legitimate game is covered by it, and its committed root checks out
+    const before: L2Point = { blockNumber: 0n, timestamp: newest.l2BlockNumber - 2n };
+    const g = await findProvableGame(l2, games, before, head, { verify: 3, l1 });
     expect(g).not.toBeNull();
-    expect(g!.l2BlockNumber).toBeGreaterThanOrEqual(newest.l2BlockNumber - 1n);
     expect(g!.verified).toBe(true);
+    expect(g!.usesSuperRoots).toBe(true);
+    const proofBlock = await l2.getBlock({ blockNumber: g!.proofBlockNumber });
+    expect(proofBlock.timestamp).toBe(g!.l2BlockNumber);
+  }, 300_000);
+});
+
+describe("super-root era: a real ARROW withdrawal initiated 2026-09-24", () => {
+  it("is covered by a verified game and never reports waiting-to-prove", async () => {
+    const s = await getStatus(l1, l2, PROVABLE_WITHDRAWAL.l2TxHash);
+    expect(s.stage).not.toBe("waiting-to-prove");
+    expect(s.withdrawal.withdrawalHash).toBe(PROVABLE_WITHDRAWAL.withdrawalHash);
+    expect(s.l2BlockNumber).toBe(PROVABLE_WITHDRAWAL.l2Block);
+    expect(s.transfer).toMatchObject({
+      l2Token: PROVABLE_WITHDRAWAL.l2Token,
+      l1Token: PROVABLE_WITHDRAWAL.l1Token,
+      to: PROVABLE_WITHDRAWAL.to,
+      amount: PROVABLE_WITHDRAWAL.amount,
+    });
+    if (s.stage === "ready-to-prove") {
+      expect(s.action).toBe("prove");
+      expect(s.game?.verified).toBe(true);
+      expect(s.game?.usesSuperRoots).toBe(true);
+      const b = await l2.getBlock({ blockNumber: s.game!.proofBlockNumber });
+      expect(b.timestamp).toBe(s.game!.l2BlockNumber);
+      expect(s.game!.l2BlockNumber).toBeGreaterThanOrEqual(PROVABLE_WITHDRAWAL.l2Timestamp);
+    }
+  }, 300_000);
+
+  it("decodes SUPER_GAME_20098's per-chain root exactly as the game contract and L2 state do", async () => {
+    const g = { rootClaim: SUPER_GAME_20098.rootClaim, extraData: SUPER_GAME_20098.extraData, l2BlockNumber: SUPER_GAME_20098.l2Timestamp };
+    expect(superRootOutputRoot(g, 10n)).toBe(SUPER_GAME_20098.outputRoot);
+    const onChain = await l1.readContract({
+      address: SUPER_GAME_20098.proxy,
+      abi: parseAbi(["function rootClaimByChainId(uint256) view returns (bytes32)"]),
+      functionName: "rootClaimByChainId",
+      args: [10n],
+    });
+    expect(onChain).toBe(SUPER_GAME_20098.outputRoot);
+    const b = await l2.getBlock({ blockNumber: SUPER_GAME_20098.l2Block });
+    expect(b.timestamp).toBe(SUPER_GAME_20098.l2Timestamp);
+    // Recomputing the output root needs eth_getProof at a block that ages out of
+    // public proof windows; verified 2026-09-24 against mainnet.optimism.io. The
+    // selection test above recomputes a fresh game's root every run.
+    let recomputed: string | undefined;
+    try {
+      recomputed = await computeOutputRoot(l2, SUPER_GAME_20098.l2Block);
+    } catch (e) {
+      console.warn(`skipping output-root recomputation for block ${SUPER_GAME_20098.l2Block}: ${e instanceof Error ? e.message.split("\n")[0] : e}`);
+    }
+    if (recomputed !== undefined) expect(recomputed).toBe(SUPER_GAME_20098.outputRoot);
   }, 300_000);
 });
