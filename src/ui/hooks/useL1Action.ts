@@ -6,6 +6,7 @@ import { walletActionsL1 } from "viem/op-stack";
 import { prove, finalize, type WithdrawalAction } from "../../lib/withdrawals.js";
 import { classifyError, type UserError } from "../../lib/errors.js";
 import { l1Public, l2Public } from "../clients.js";
+import { track } from "../analytics.js";
 
 export type L1ActionState =
   | { phase: "idle" }
@@ -30,6 +31,7 @@ export function useL1Action(action: WithdrawalAction, l2TxHash: Hash, onDone?: (
           ? await prove(l1Wallet, l1Public, l2Public, l2TxHash)
           : await finalize(l1Wallet, l1Public, l2Public, l2TxHash);
       setState({ phase: "mining", l1TxHash });
+      track(action === "prove" ? "prove_sent" : "finalize_sent");
       const receipt = await l1Public.waitForTransactionReceipt({ hash: l1TxHash });
       if (receipt.status !== "success") throw new Error(`Ethereum transaction reverted: ${l1TxHash}`);
       setState({ phase: "done", l1TxHash });

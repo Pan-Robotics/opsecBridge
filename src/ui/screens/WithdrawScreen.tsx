@@ -12,6 +12,7 @@ import { useResolve } from "../hooks/useResolve.js";
 import ErrorPanel from "../components/ErrorPanel.js";
 import RouteCard from "../components/RouteCard.js";
 import { Field, Pill, Skeleton, Spinner, TxLink } from "../components/primitives.js";
+import { track } from "../analytics.js";
 
 
 export default function WithdrawScreen({
@@ -83,6 +84,7 @@ export default function WithdrawScreen({
         chainId: tx.chainId,
       });
       setTxHash(hash);
+      track("withdraw_sent", route.data.symbol);
     } catch (err) {
       setSubmitError(classifyError(err));
     }

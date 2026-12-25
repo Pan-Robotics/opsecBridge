@@ -4,8 +4,9 @@ import type { Route } from "../lib/route.js";
 import ResolveScreen from "./screens/ResolveScreen.js";
 import WithdrawScreen from "./screens/WithdrawScreen.js";
 import TrackScreen from "./screens/TrackScreen.js";
+import { useAnalytics } from "./analytics.js";
 
-const SITE_URL = import.meta.env.VITE_SITE_URL ?? "https://www.cryptoopsec.com";
+const SITE_URL = import.meta.env.VITE_SITE_URL ?? "https://cryptoopsec.com";
 const REPO_URL = import.meta.env.VITE_REPO_URL ?? "https://github.com/Pan-Robotics/opsecBridge";
 
 const TABS: [Route, string][] = [
@@ -16,6 +17,7 @@ const TABS: [Route, string][] = [
 
 export default function App() {
   const { route, params, navigate } = useRoute();
+  useAnalytics(route);
   const Screen = route === "withdraw" ? WithdrawScreen : route === "track" ? TrackScreen : ResolveScreen;
   return (
     <div className="flex min-h-screen flex-col">
@@ -60,7 +62,7 @@ export default function App() {
           .
         </p>
         <p className="mt-2">
-          Client-side only: this page talks to public RPCs and your wallet. It never holds funds and deploys no contracts. Verify the bridge address
+          Client-side only: this page talks to public RPCs and your wallet, and sends CryptoOpsec cookie-free page counts that never include an address, amount or transaction. It never holds funds and deploys no contracts. Verify the bridge address
           (0x4200000000000000000000000000000000000010) and the OptimismPortal in your wallet before signing. A{" "}
           <a href={SITE_URL} className="text-brand hover:text-brand2">CryptoOpsec</a> app tool.
         </p>
