@@ -54,7 +54,7 @@ await check(`site ${SITE_URL}`, async () => {
   const res = await fetch(SITE_URL, { redirect: "follow" });
   const html = await res.text();
   if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-  if (!/<title>Bridge: CryptoOpsec<\/title>/.test(html)) throw new Error("title missing");
+  if (!/<title>[^<]*CryptoOpsec Bridge<\/title>/.test(html)) throw new Error("title missing");
   return `HTTP 200, title ok`;
 });
 
