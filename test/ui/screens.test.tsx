@@ -80,7 +80,7 @@ describe("App shell", () => {
   it("renders the nav, connect button and footer on the resolve screen", async () => {
     await mount("#/resolve");
     expect(text()).toContain("Resolve a token");
-    expect(text()).toContain("Connect Injected");
+    expect(text()).toContain("Connect wallet");
     expect(text()).toContain("Canonical bridge only. 7-day withdrawal window.");
     expect(text()).toContain("ARROW (legacy)");
   });

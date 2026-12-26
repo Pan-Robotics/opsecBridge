@@ -13,7 +13,7 @@ export default function RouteCard({ route, onWithdraw }: { route: ResolvedRoute;
         <Pill tone="green">standard bridge</Pill>
         {onWithdraw && (
           <button className="btn ml-auto" onClick={onWithdraw}>
-            Withdraw {route.symbol} &rarr;
+            Withdraw {route.symbol}
           </button>
         )}
       </div>

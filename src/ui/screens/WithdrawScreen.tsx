@@ -97,7 +97,7 @@ export default function WithdrawScreen({
         <div className="card text-sm text-muted">
           Resolve a token first so the route can be verified.{" "}
           <button className="text-brand hover:text-brand2" onClick={() => navigate("resolve")}>
-            Go to Resolve &rarr;
+            Go to Resolve
           </button>
         </div>
       </div>
@@ -129,14 +129,14 @@ export default function WithdrawScreen({
                 {receipt.data?.status === "reverted" && <span className="text-sm text-rose-300">The transaction reverted.</span>}
               </div>
               <div>
-                <div className="text-xs uppercase tracking-wide text-muted">L2 transaction</div>
+                <div className="meta-label">L2 transaction</div>
                 <TxLink chain="l2" hash={txHash} label={txHash} />
               </div>
               <p className="text-sm text-muted">
                 Save this hash. It is the only key you need to prove and finalize later, from any wallet.
               </p>
               <button className="btn" onClick={() => navigate("track", { tx: txHash })}>
-                Track it &rarr;
+                Track this withdrawal
               </button>
             </div>
           ) : (

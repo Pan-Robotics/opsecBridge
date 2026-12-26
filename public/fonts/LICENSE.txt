@@ -1,0 +1,4 @@
+IBM Plex Sans (IBM Corp., Reserved Font Name "Plex") and JetBrains Mono (JetBrains)
+are licensed under the SIL Open Font License 1.1 (https://openfontlicense.org).
+These are the latin variable-weight woff2 subsets as served by Google Fonts / Fontsource,
+self-hosted here so the site ships no third-party font requests.

@@ -49,7 +49,7 @@ export function Skeleton({ lines = 3 }: { lines?: number }) {
 export function Stat({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
   return (
     <div className="rounded-lg border border-edge bg-panel2/60 p-3">
-      <div className="text-xs uppercase tracking-wide text-muted">{label}</div>
+      <div className="meta-label">{label}</div>
       <div className="mt-1 break-all text-sm font-semibold text-white">{value}</div>
       {sub && <div className="mt-0.5 text-xs text-muted">{sub}</div>}
     </div>

@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* Self-hosted fonts (SIL OFL, see /fonts/LICENSE.txt): no request to a third party. */
+@font-face { font-family: "IBM Plex Sans"; src: url("/fonts/plex-sans-latin.woff2") format("woff2"); font-weight: 100 700; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2"); font-weight: 400 600; font-display: swap; }
+
 /* CryptoOpsec cyber theme: steel-blue darks + gold accent (matches dyor.cryptoopsec.com). */
 @theme {
   --color-bg: #050f19;
@@ -10,8 +14,7 @@
   --color-brand2: #e3bd44;
   --color-muted: #7e96b8;
   --color-ink: #e6eaf3;
-  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-orbitron: Orbitron, ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -21,21 +24,28 @@
 
 body {
   margin: 0;
-  background: radial-gradient(1100px 550px at 75% -10%, #16314a 0%, transparent 60%), var(--color-bg);
+  background: var(--color-bg);
   color: var(--color-ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
 }
 
 @layer base {
+  /* Headings share the text face; size and weight carry the hierarchy. */
   h1,
   h2 {
-    font-family: var(--font-orbitron);
-    letter-spacing: 0.01em;
+    letter-spacing: -0.011em;
+    text-wrap: balance;
   }
 }
 
 @layer components {
+  .wordmark {
+    @apply font-bold tracking-tight;
+  }
+  .meta-label {
+    @apply text-xs text-muted;
+  }
   .card {
     @apply rounded-xl border border-edge bg-panel p-5;
   }
@@ -52,7 +62,7 @@ body {
     @apply w-full rounded-lg border border-edge bg-panel2 px-4 py-3 font-mono text-sm text-white placeholder-muted outline-none focus:border-brand;
   }
   .label {
-    @apply mb-1 block text-xs uppercase tracking-wide text-muted;
+    @apply mb-1 block text-xs font-medium text-muted;
   }
   .mono {
     @apply font-mono;

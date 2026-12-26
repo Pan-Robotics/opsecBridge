@@ -30,7 +30,7 @@ export default function ConnectButton() {
     <div className="flex items-center gap-2">
       {connectors.map((c) => (
         <button key={c.uid} className={c === primary ? "btn" : "btn-ghost"} disabled={isPending} onClick={() => connect({ connector: c })}>
-          {isPending ? "Connecting..." : `Connect ${c.name}`}
+          {isPending ? "Connecting..." : c.name === "Injected" ? "Connect wallet" : `Connect ${c.name}`}
         </button>
       ))}
       {error && <span className="text-xs text-rose-300">{error.message.split("\n")[0]}</span>}

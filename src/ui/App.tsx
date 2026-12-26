@@ -21,17 +21,16 @@ export default function App() {
   const Screen = route === "withdraw" ? WithdrawScreen : route === "track" ? TrackScreen : ResolveScreen;
   return (
     <div className="flex min-h-screen flex-col">
-      <header className="sticky top-0 z-20 border-b border-brand/20 bg-panel/90 backdrop-blur-md">
+      <header className="sticky top-0 z-20 border-b border-edge bg-bg">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
-          <a href={SITE_URL} className="flex items-center gap-1 text-xs text-muted transition hover:text-brand" title="Back to CryptoOpsec">
-            <span aria-hidden>&larr;</span>
-            <span className="font-orbitron font-bold tracking-tight text-brand">CryptoOpsec</span>
+          <a href={SITE_URL} className="wordmark flex items-center gap-2 text-brand transition hover:text-brand2" title="Back to CryptoOpsec">
+            <svg viewBox="0 0 64 64" className="h-7 w-7" aria-hidden="true">
+              <path d="M32 5C40 10 47 12.5 55 13.5V30C55 44 45.5 53 32 59C18.5 53 9 44 9 30V13.5C17 12.5 24 10 32 5Z" fill="none" stroke="#c9a31d" strokeWidth="5" strokeLinejoin="round" />
+              <path d="M32 19.5a6.5 6.5 0 0 1 3.4 12.04L37.6 44H26.4l2.2-12.46A6.5 6.5 0 0 1 32 19.5Z" fill="#c9a31d" />
+            </svg>
+            CryptoOpsec
           </a>
-          <span className="hidden text-edge sm:inline">/</span>
-          <a href="#/resolve" className="flex items-center gap-2 font-orbitron font-bold tracking-tight text-white">
-            <span className="grid h-7 w-7 place-items-center rounded-lg bg-gradient-to-br from-brand to-brand2 text-[#04101b]">&#x21C4;</span>
-            Bridge
-          </a>
+          <a href="#/resolve" className="wordmark -ml-4 text-white">Bridge</a>
           <nav className="flex flex-wrap gap-1 text-sm">
             {TABS.map(([r, label]) => (
               <button
@@ -62,7 +61,7 @@ export default function App() {
           .
         </p>
         <p className="mt-2">
-          Client-side only: this page talks to public RPCs and your wallet, and sends CryptoOpsec cookie-free page counts that never include an address, amount or transaction. It never holds funds and deploys no contracts. Verify the bridge address
+          This page talks only to public RPCs and your wallet. It never holds funds, and its cookie-free visit counts never include an address, amount or transaction. Check the bridge address
           (0x4200000000000000000000000000000000000010) and the OptimismPortal in your wallet before signing. A{" "}
           <a href={SITE_URL} className="text-brand hover:text-brand2">CryptoOpsec</a> app tool.
         </p>

@@ -63,7 +63,7 @@ export default function WithdrawalCard({ l2TxHash, hint }: { l2TxHash: Hash; hin
     <div className="card space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <div className="min-w-0">
-          <div className="text-xs uppercase tracking-wide text-muted">L2 withdrawal tx</div>
+          <div className="meta-label">L2 withdrawal tx</div>
           <TxLink chain="l2" hash={l2TxHash} />
         </div>
         {status.data && <Pill tone={STAGE_TONE[status.data.stage]}>{STAGE_LABEL[status.data.stage]}</Pill>}
@@ -73,17 +73,17 @@ export default function WithdrawalCard({ l2TxHash, hint }: { l2TxHash: Hash; hin
       {transfer && (
         <div className="grid gap-2 text-sm sm:grid-cols-3">
           <div>
-            <div className="text-xs uppercase tracking-wide text-muted">Amount</div>
+            <div className="meta-label">Amount</div>
             <div className="font-semibold text-white">
               {decimals !== undefined ? formatAmount(transfer.amount, decimals) : transfer.amount.toString()} {symbol ?? ""}
             </div>
           </div>
           <div>
-            <div className="text-xs uppercase tracking-wide text-muted">Token L2 &rarr; L1</div>
-            <AddressLink chain="l2" address={transfer.l2Token} /> &rarr; <AddressLink chain="l1" address={transfer.l1Token} />
+            <div className="meta-label">Token (OP Mainnet, then Ethereum)</div>
+            <AddressLink chain="l2" address={transfer.l2Token} /> to <AddressLink chain="l1" address={transfer.l1Token} />
           </div>
           <div>
-            <div className="text-xs uppercase tracking-wide text-muted">Recipient on Ethereum</div>
+            <div className="meta-label">Recipient on Ethereum</div>
             <AddressLink chain="l1" address={transfer.to} />
           </div>
         </div>
@@ -98,7 +98,7 @@ export default function WithdrawalCard({ l2TxHash, hint }: { l2TxHash: Hash; hin
           <div className="md:w-64">
             {remaining !== undefined && remaining > 0 && (
               <div className="mb-3 rounded-lg border border-edge bg-panel2/60 p-3 text-center">
-                <div className="text-xs uppercase tracking-wide text-muted">Countdown</div>
+                <div className="meta-label">Countdown</div>
                 <div className="mono text-lg font-semibold text-white">{formatDuration(remaining)}</div>
               </div>
             )}
