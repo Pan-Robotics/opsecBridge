@@ -7,7 +7,7 @@ import TrackScreen from "./screens/TrackScreen.js";
 import { useAnalytics } from "./analytics.js";
 
 const SITE_URL = import.meta.env.VITE_SITE_URL ?? "https://cryptoopsec.com";
-const REPO_URL = import.meta.env.VITE_REPO_URL ?? "https://github.com/Pan-Robotics/opsecBridge";
+const REPO_URL = import.meta.env.VITE_REPO_URL ?? "https://github.com/Crypto-OpSec/opsecBridge";
 
 const TABS: [Route, string][] = [
   ["resolve", "1. Resolve"],
